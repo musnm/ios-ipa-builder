@@ -82,20 +82,49 @@ jobs:
         with:
           toolchain: 1.95.0
           targets: aarch64-apple-ios
-      - name: Install runtime and V8 tools
+      - name: Install available LLVM and LLD
+        id: llvm
         run: |
-          brew install llvm@23 lld@23 cmake ninja
-          echo "$(brew --prefix llvm@23)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix lld@23)/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          brew update --quiet || true
+          llvm_formula=''
+          for candidate in llvm@23 llvm@22 llvm@21 llvm@20 llvm@19; do
+            if brew info --json=v2 --formula "$candidate" >/dev/null 2>&1; then
+              llvm_formula="$candidate"
+              break
+            fi
+          done
+          lld_formula=''
+          for candidate in lld@23 lld@22 lld@21 lld@20 lld@19 lld; do
+            if brew info --json=v2 --formula "$candidate" >/dev/null 2>&1; then
+              lld_formula="$candidate"
+              break
+            fi
+          done
+          test -n "$llvm_formula" && test -n "$lld_formula"
+          echo "Using $llvm_formula and $lld_formula" | tee diagnostics/toolchain.txt
+          brew install "$llvm_formula" "$lld_formula" cmake ninja
+          llvm_prefix="$(brew --prefix "$llvm_formula")"
+          lld_prefix="$(brew --prefix "$lld_formula")"
+          test -x "$lld_prefix/bin/ld64.lld"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          echo "$lld_prefix/bin" >> "$GITHUB_PATH"
+          echo "llvm_prefix=$llvm_prefix" >> "$GITHUB_OUTPUT"
+          echo "lld_prefix=$lld_prefix" >> "$GITHUB_OUTPUT"
+          echo "OPERIT_IOS_V8_LLVM=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "OPERIT_IOS_V8_LLD=$lld_prefix" >> "$GITHUB_ENV"
+          "$llvm_prefix/bin/clang" --version | tee -a diagnostics/toolchain.txt
+          "$lld_prefix/bin/ld64.lld" --version | tee -a diagnostics/toolchain.txt
       - name: Identify toolchain
         id: toolchain
         run: |
+          set -euo pipefail
           toolchain_hash="$({
             xcodebuild -version
             xcrun --sdk iphoneos --show-sdk-version
             xcrun --sdk iphoneos clang --version
-            "$(brew --prefix llvm@23)/bin/clang" --version
-            "$(brew --prefix lld@23)/bin/ld64.lld" --version
+            "${{ steps.llvm.outputs.llvm_prefix }}/bin/clang" --version
+            "${{ steps.llvm.outputs.lld_prefix }}/bin/ld64.lld" --version
             cmake --version
             ninja --version
           } | shasum -a 256 | awk '{ print $1 }')"
