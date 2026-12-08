@@ -14,12 +14,17 @@ jobs:
           run-id: 48011523664
           github-token: ${{ github.token }}
           path: diagnostics
-      - name: Print bounded evidence
+      - name: Summarize
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          for name, size in [('processes.log', 6500), ('v8.log', 6000)]:
-              t = Path('diagnostics', name).read_text(errors='replace')
-              print('\nFILE', name, 'BYTES', len(t))
-              print(t[-size:])
+          import re
+          t=Path('diagnostics/v8.log').read_text(errors='replace')
+          p=re.findall(r'^.*\[\d+/\d+\].*$',t,re.M)
+          print('FIRST PROGRESS:', '\n'.join(p[:3]))
+          print('LAST PROGRESS:', '\n'.join(p[-8:]))
+          print('FAILURES:', '\n'.join(x for x in t.splitlines() if 'FAILED:' in x or 'error:' in x)[:2000])
+          t=Path('diagnostics/processes.log').read_text()
+          print('PROCESS SAMPLE:')
+          print('\n'.join(x[:260] for x in t.splitlines() if 'ninja' in x or 'cargo build' in x)[-2000:])
           PY
