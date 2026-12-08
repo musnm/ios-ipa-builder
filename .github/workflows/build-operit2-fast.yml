@@ -1,0 +1,166 @@
+name: Build Operit2 for iOS 16.1
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: operit2-ios16
+  cancel-in-progress: false
+jobs:
+  ipa:
+    # macos-15 (arm64) shares Runner.arch so the validated ARM V8 cache restores.
+    runs-on: macos-15
+    timeout-minutes: 200
+    env:
+      RUSTFLAGS: -Awarnings
+      PYTHONUNBUFFERED: '1'
+      CARGO_TERM_COLOR: never
+      IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+      OPERIT_ARM64_DEPLOYMENT_TARGET: '16.0'
+      BUILDER_SHA: 1ae76c72151a5d44011296dd318a6b17a96b0a4d
+      V8_CACHE_KEY: macOS-ARM64-ios-v8-d59db962ff86cb24078c9aeec1b9c142013e1a96350b832e9f8ac3b1668464e8-4182c5ac6906a8e796fd6eb3e04321ecdf6e955494b8644c5aa10301676deb58
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout pinned source
+        uses: actions/checkout@v4
+        with:
+          repository: AAswordman/Operit2
+          ref: f350c2314e04a58ee299bb00bb7af068260fe7fa
+          persist-credentials: false
+      - name: Fetch compatibility scripts by full commit
+        run: |
+          set -euo pipefail
+          mkdir -p diagnostics .builder
+          for script in prepare-operit2-ios16.py validate-operit2-ios16.py; do
+            curl -fLsS --retry 5 --retry-delay 3 --retry-all-errors \
+              "https://raw.githubusercontent.com/musnm/ios-ipa-builder/${BUILDER_SHA}/scripts/${script}" \
+              -o ".builder/${script}"
+            python3 -m py_compile ".builder/${script}"
+          done
+      - name: Restore already-built V8 first
+        uses: actions/cache/restore@v4
+        with:
+          path: tools/release/work/ios-v8
+          key: ${{ env.V8_CACHE_KEY }}
+          fail-on-cache-miss: true
+      - name: Apply source compatibility overlay
+        run: |
+          set -euo pipefail
+          python3 .builder/prepare-operit2-ios16.py
+          git diff -- apps/flutter/app/ios hosts/ios/linux-runtime > diagnostics/ios16-source.patch
+      - name: Reuse validated rootfs
+        uses: actions/download-artifact@v4
+        with:
+          name: operit2-rootfs-48014717878
+          run-id: 48014717878
+          github-token: ${{ github.token }}
+          path: apps/flutter/app/ios/Runner
+      - name: Verify rootfs
+        working-directory: apps/flutter/app/ios/Runner
+        run: shasum -a 256 -c arm64-rootfs.tar.gz.sha256
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.11.5
+      - name: Install FVM
+        run: |
+          dart pub global activate fvm 4.3.0
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: ~/fvm
+          key: ${{ runner.os }}-fvm-${{ hashFiles('apps/flutter/app/.fvmrc') }}
+      - name: Install pinned Flutter
+        working-directory: apps/flutter/app
+        run: fvm install --skip-pub-get
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: aarch64-apple-ios
+      - name: Install LLVM and LLD
+        id: llvm
+        run: |
+          set -euo pipefail
+          llvm_formula=llvm@23
+          if ! brew info --json=v2 --formula "$llvm_formula" >/dev/null 2>&1; then
+            llvm_formula=$(brew search --formula '/^llvm@2[0-9]$/' | sort -V | tail -1)
+          fi
+          lld_formula=${llvm_formula/llvm/lld}
+          brew info --json=v2 --formula "$lld_formula" >/dev/null 2>&1 || lld_formula=lld
+          brew install "$llvm_formula" "$lld_formula" cmake ninja
+          llvm_prefix="$(brew --prefix "$llvm_formula")"
+          lld_prefix="$(brew --prefix "$lld_formula")"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          echo "$lld_prefix/bin" >> "$GITHUB_PATH"
+          echo "OPERIT_IOS_V8_LLVM=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "OPERIT_IOS_V8_LLD=$lld_prefix" >> "$GITHUB_ENV"
+      - name: Build iOS ARM64 runtime for iOS 16
+        run: bash tools/runtime/ios/arm64/build.sh ios
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/git
+            ~/.cargo/registry
+            core/target
+            apps/flutter/native/operit-flutter-bridge/target
+            hosts/apple/target
+            hosts/web/target
+            target/operit-build-tools
+          key: ${{ runner.os }}-rust-1.95.0-cargo-ios16-${{ hashFiles('core/Cargo.lock', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+      - name: Bundle models catalog
+        run: python3 tools/build_scripts/models_dev_bundle.py
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 4.0.10
+          actions-cache-folder: emsdk-cache
+      - name: Install plugin tools
+        run: |
+          npm install --prefix .ci-tools/typescript --no-audit --no-fund typescript@5.9.3
+          corepack enable
+      - name: Generate Dart proxies
+        run: |
+          cargo check --manifest-path core/crates/proxy/local/Cargo.toml --quiet
+      - name: Use cached V8 without rebuilding
+        run: |
+          set -euo pipefail
+          python3 tools/build_scripts/prepare_ios_v8.py --target aarch64-apple-ios --env-file tools/release/work/ios-v8/device.env 2>&1 | tee diagnostics/v8.log
+      - name: Build iOS 16 app from source
+        timeout-minutes: 100
+        run: |
+          set -euo pipefail
+          python3 tools/build_scripts/build_flutter_ios.py --skip-proxy-generation --skip-package --build-number 66 2>&1 | tee diagnostics/ios.log
+      - name: Check minimum OS and missing symbol
+        run: python3 .builder/validate-operit2-ios16.py apps/flutter/app/build/ios/iphoneos/Runner.app
+      - name: Package validated IPA
+        run: |
+          set -euo pipefail
+          APP=apps/flutter/app/build/ios/iphoneos/Runner.app
+          test -s "$APP/Runner"
+          rm -rf "$RUNNER_TEMP/operit2-ios16" ipa-output
+          mkdir -p "$RUNNER_TEMP/operit2-ios16/Payload" ipa-output
+          ditto "$APP" "$RUNNER_TEMP/operit2-ios16/Payload/Runner.app"
+          cd "$RUNNER_TEMP/operit2-ios16"
+          ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/ipa-output/Operit2-iOS16-unsigned.ipa"
+          cd "$GITHUB_WORKSPACE/ipa-output"
+          unzip -t Operit2-iOS16-unsigned.ipa > "$RUNNER_TEMP/ipa-check.txt"
+          shasum -a 256 Operit2-iOS16-unsigned.ipa > Operit2-iOS16-unsigned.ipa.sha256
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Operit2-iOS16-unsigned-ipa
+          path: ipa-output/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: operit2-ios16-diagnostics-${{ github.run_id }}
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
