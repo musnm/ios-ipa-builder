@@ -1,0 +1,86 @@
+name: Diagnose Operit2 V8
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  v8:
+    runs-on: macos-15
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: AAswordman/Operit2
+          ref: f350c2314e04a58ee299bb00bb7af068260fe7fa
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: aarch64-apple-ios
+      - name: Install tools
+        run: brew install llvm@23 lld@23 cmake ninja
+      - name: Identify toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          toolchain_hash="$({
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            xcrun --sdk iphoneos clang --version
+            "$(brew --prefix llvm@23)/bin/clang" --version
+            "$(brew --prefix lld@23)/bin/ld64.lld" --version
+            cmake --version
+            ninja --version
+          } | shasum -a 256 | awk '{ print $1 }')"
+          echo "hash=$toolchain_hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: tools/release/work/ios-v8/*/aarch64-apple-ios
+          key: ${{ runner.os }}-${{ runner.arch }}-ios-v8-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('tools/build_scripts/prepare_ios_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+      - name: Enable verbose compiler output
+        run: |
+          mkdir -p diagnostics
+          cp tools/build_scripts/prepare_ios_v8.py diagnostics/prepare_ios_v8.original.py
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tools/build_scripts/prepare_ios_v8.py')
+          s = p.read_text()
+          old = 'run(["cargo", "build", "--locked",'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, 'run(["cargo", "build", "-vv", "--locked",'))
+          PY
+      - name: Build V8 with diagnostics
+        timeout-minutes: 80
+        shell: bash
+        env:
+          PYTHONUNBUFFERED: '1'
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          (
+            while true; do
+              date -u
+              ps -axo pid,ppid,%cpu,%mem,etime,command | grep -E 'cargo|rustc|clang|ninja|python|curl|git|gn' | grep -v grep || true
+              df -h .
+              find tools/release/work/ios-v8 -name .ninja_log -exec tail -5 {} \; 2>/dev/null || true
+              sleep 60
+            done
+          ) > diagnostics/processes.log 2>&1 &
+          MONITOR_PID=$!
+          trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
+          python3 tools/build_scripts/prepare_ios_v8.py --target aarch64-apple-ios --env-file tools/release/work/ios-v8/device.env 2>&1 | tee diagnostics/v8.log
+      - name: Upload diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: operit2-v8-diagnostics
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload verified V8 library
+        uses: actions/upload-artifact@v4
+        with:
+          name: operit2-verified-ios-v8
+          path: tools/release/work/ios-v8/*/aarch64-apple-ios/
+          if-no-files-found: error
+          retention-days: 7
