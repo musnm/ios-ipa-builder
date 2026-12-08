@@ -9,7 +9,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   ipa:
-    runs-on: macos-15
+    # macos-15 is arm64 and was rejected for capacity; use the Intel label.
+    runs-on: macos-15-intel
     timeout-minutes: 350
     env:
       RUSTFLAGS: -Awarnings
@@ -36,6 +37,8 @@ jobs:
           persist-credentials: false
       - name: Apply source compatibility overlay
         run: |
+          set -euo pipefail
+          mkdir -p diagnostics
           python3 .builder/scripts/prepare-operit2-ios16.py
           git diff -- apps/flutter/app/ios hosts/ios/linux-runtime > diagnostics/ios16-source.patch
       - name: Reuse validated rootfs
@@ -91,12 +94,15 @@ jobs:
             ninja --version
           } | shasum -a 256 | awk '{ print $1 }')"
           echo "hash=$toolchain_hash" >> "$GITHUB_OUTPUT"
-      - name: Restore verified iOS 14 V8 cache
+      - name: Restore verified iOS V8 cache
         uses: actions/cache/restore@v4
         id: v8cache
         with:
           path: tools/release/work/ios-v8/*/aarch64-apple-ios
           key: ${{ runner.os }}-${{ runner.arch }}-ios-v8-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('tools/build_scripts/prepare_ios_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ARM64-ios-v8-
+            ${{ runner.os }}-X64-ios-v8-
       - name: Build iOS ARM64 runtime for iOS 16
         run: bash tools/runtime/ios/arm64/build.sh ios
       - uses: actions/cache@v4
