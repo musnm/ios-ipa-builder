@@ -9,7 +9,6 @@ concurrency:
   cancel-in-progress: false
 jobs:
   ipa:
-    # macos-15 is arm64 and was rejected for capacity; use the Intel label.
     runs-on: macos-15-intel
     timeout-minutes: 350
     env:
@@ -18,6 +17,7 @@ jobs:
       CARGO_TERM_COLOR: never
       IPHONEOS_DEPLOYMENT_TARGET: '16.0'
       OPERIT_ARM64_DEPLOYMENT_TARGET: '16.0'
+      BUILDER_SHA: 1ae76c72151a5d44011296dd318a6b17a96b0a4d
     defaults:
       run:
         shell: bash
@@ -28,19 +28,25 @@ jobs:
           repository: AAswordman/Operit2
           ref: f350c2314e04a58ee299bb00bb7af068260fe7fa
           persist-credentials: false
-      - name: Checkout compatibility scripts
-        uses: actions/checkout@v4
-        with:
-          repository: musnm/ios-ipa-builder
-          ref: 1ae76c7215
-          path: .builder
-          persist-credentials: false
+      - name: Fetch compatibility scripts by full commit
+        run: |
+          set -euo pipefail
+          mkdir -p diagnostics .builder
+          for script in prepare-operit2-ios16.py validate-operit2-ios16.py; do
+            curl -fLsS --retry 5 --retry-delay 3 --retry-all-errors \
+              "https://raw.githubusercontent.com/musnm/ios-ipa-builder/${BUILDER_SHA}/scripts/${script}" \
+              -o ".builder/${script}"
+            python3 -m py_compile ".builder/${script}"
+            sha256sum ".builder/${script}" | tee -a diagnostics/builder-scripts.sha256
+          done
+          grep -q 'deployment_target' .builder/prepare-operit2-ios16.py
+          grep -q 'verbose_abort' .builder/validate-operit2-ios16.py
       - name: Apply source compatibility overlay
         run: |
           set -euo pipefail
-          mkdir -p diagnostics
-          python3 .builder/scripts/prepare-operit2-ios16.py
+          python3 .builder/prepare-operit2-ios16.py
           git diff -- apps/flutter/app/ios hosts/ios/linux-runtime > diagnostics/ios16-source.patch
+          test -s diagnostics/ios16-source.patch
       - name: Reuse validated rootfs
         uses: actions/download-artifact@v4
         with:
@@ -101,8 +107,8 @@ jobs:
           path: tools/release/work/ios-v8/*/aarch64-apple-ios
           key: ${{ runner.os }}-${{ runner.arch }}-ios-v8-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('tools/build_scripts/prepare_ios_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-ARM64-ios-v8-
-            ${{ runner.os }}-X64-ios-v8-
+            macOS-ARM64-ios-v8-
+            macOS-X64-ios-v8-
       - name: Build iOS ARM64 runtime for iOS 16
         run: bash tools/runtime/ios/arm64/build.sh ios
       - uses: actions/cache@v4
@@ -158,13 +164,14 @@ jobs:
           set -euo pipefail
           python3 tools/build_scripts/build_flutter_ios.py --skip-proxy-generation --skip-package --build-number 66 2>&1 | tee diagnostics/ios.log
       - name: Check minimum OS and missing symbol
-        run: python3 .builder/scripts/validate-operit2-ios16.py apps/flutter/app/build/ios/iphoneos/Runner.app
+        run: python3 .builder/validate-operit2-ios16.py apps/flutter/app/build/ios/iphoneos/Runner.app
       - name: Package validated IPA
         run: |
           set -euo pipefail
           APP=apps/flutter/app/build/ios/iphoneos/Runner.app
           test -s "$APP/Runner"
           file "$APP/Runner" | grep arm64
+          rm -rf "$RUNNER_TEMP/operit2-ios16" ipa-output
           mkdir -p "$RUNNER_TEMP/operit2-ios16/Payload" ipa-output
           ditto "$APP" "$RUNNER_TEMP/operit2-ios16/Payload/Runner.app"
           cd "$RUNNER_TEMP/operit2-ios16"
@@ -180,6 +187,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Publish release
+        if: success()
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
