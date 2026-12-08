@@ -8,21 +8,18 @@ jobs:
   report:
     runs-on: ubuntu-latest
     steps:
-      - name: Extract V8 stall evidence
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: operit2-v8-diagnostics
+          run-id: 48011523664
+          github-token: ${{ github.token }}
+          path: diagnostics
+      - name: Print bounded evidence
         run: |
-          mkdir -p report
-          gh api --allow-escape-sequences "repos/$GH_REPO/actions/jobs/147247834474/logs" > report/original.log
           python3 - <<'PY'
           from pathlib import Path
-          import re
-          text = Path('report/original.log').read_text(errors='replace')
-          text = re.sub(r'\x1b\[[0-9;]*m', '', text)
-          i = text.rfind('Building V8 ')
-          print('TOTAL BYTES:', len(text), 'V8 OFFSET:', i)
-          print(text[i:i+3500])
-          print('TAIL:')
-          print(text[-6500:])
+          for name, size in [('processes.log', 6500), ('v8.log', 6000)]:
+              t = Path('diagnostics', name).read_text(errors='replace')
+              print('\nFILE', name, 'BYTES', len(t))
+              print(t[-size:])
           PY
