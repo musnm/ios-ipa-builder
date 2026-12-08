@@ -1,21 +1,17 @@
 name: Build Operit2 IPA
-
 on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: 'Operit2 commit, tag or branch'
+        description: Operit2 commit, tag or branch
         required: true
-        default: 'f350c2314e04a58ee299bb00bb7af068260fe7fa'
+        default: f350c2314e04a58ee299bb00bb7af068260fe7fa
         type: string
-
 permissions:
   contents: write
-
 concurrency:
   group: operit2-ios-${{ github.ref }}
   cancel-in-progress: false
-
 jobs:
   rootfs:
     runs-on: ubuntu-24.04
@@ -44,15 +40,16 @@ jobs:
             apps/flutter/app/ios/Runner/arm64-rootfs.tar.gz.sha256
           if-no-files-found: error
           retention-days: 3
-
   ipa:
     needs: rootfs
     runs-on: macos-15
-    timeout-minutes: 300
+    timeout-minutes: 350
     env:
       RUSTFLAGS: -Awarnings
       RUST_TOOLCHAIN_VERSION: 1.95.0
       FVM_VERSION: 4.3.0
+      PYTHONUNBUFFERED: '1'
+      CARGO_TERM_COLOR: never
     defaults:
       run:
         shell: bash
@@ -93,6 +90,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          targets: aarch64-apple-ios
       - name: Install runtime and V8 tools
         run: |
           brew install llvm@23 lld@23 cmake ninja
@@ -111,7 +109,8 @@ jobs:
             ninja --version
           } | shasum -a 256 | awk '{ print $1 }')"
           echo "hash=$toolchain_hash" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: v8cache
         with:
           path: tools/release/work/ios-v8/*/aarch64-apple-ios
           key: ${{ runner.os }}-${{ runner.arch }}-ios-v8-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('tools/build_scripts/prepare_ios_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
@@ -144,12 +143,45 @@ jobs:
           cargo check --manifest-path core/crates/proxy/local/Cargo.toml --quiet
           test -f apps/flutter/app/lib/core/proxy/generated/CoreProxyClients.g.dart
           test -f apps/flutter/app/lib/core/proxy/generated/CoreProxyModels.g.dart
-      - name: Prepare jitless V8
+      - name: Enable V8 build progress
         run: |
-          rustup target add aarch64-apple-ios
-          python3 tools/build_scripts/prepare_ios_v8.py --target aarch64-apple-ios --env-file tools/release/work/ios-v8/device.env
+          mkdir -p diagnostics
+          cp tools/build_scripts/prepare_ios_v8.py diagnostics/prepare_ios_v8.original.py
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tools/build_scripts/prepare_ios_v8.py')
+          s = p.read_text()
+          old = 'run(["cargo", "build", "--locked",'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, 'run(["cargo", "build", "-vv", "--locked",'))
+          PY
+      - name: Prepare jitless V8
+        timeout-minutes: 180
+        run: |
+          set -euo pipefail
+          (
+            while true; do
+              date -u
+              ps -axo pid,ppid,%cpu,%mem,etime,comm | grep -E 'cargo|rustc|clang|ninja|python' || true
+              df -h .
+              find tools/release/work/ios-v8 -name .ninja_log -exec tail -3 {} \; 2>/dev/null || true
+              sleep 60
+            done
+          ) > diagnostics/processes.log 2>&1 &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          python3 tools/build_scripts/prepare_ios_v8.py --target aarch64-apple-ios --env-file tools/release/work/ios-v8/device.env 2>&1 | tee diagnostics/v8.log
+      - name: Save verified V8 immediately
+        if: steps.v8cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: tools/release/work/ios-v8/*/aarch64-apple-ios
+          key: ${{ steps.v8cache.outputs.cache-primary-key }}
       - name: Build unsigned iOS app
-        run: python3 tools/build_scripts/build_flutter_ios.py
+        timeout-minutes: 120
+        run: |
+          set -euo pipefail
+          python3 tools/build_scripts/build_flutter_ios.py --skip-proxy-generation --skip-package 2>&1 | tee diagnostics/ios.log
       - name: Package and validate IPA
         run: |
           set -euo pipefail
@@ -184,3 +216,11 @@ jobs:
           printf 'Source: https://github.com/AAswordman/Operit2/commit/%s\n\nUnsigned arm64 device IPA. SHA-256 included.\n' "$SOURCE_SHA" > "$RUNNER_TEMP/release-notes.md"
           gh release create "$TAG" ipa-output/* --title "Operit2 unsigned IPA #${GITHUB_RUN_NUMBER}" --notes-file "$RUNNER_TEMP/release-notes.md" --target "$GITHUB_SHA"
           echo "IPA release: https://github.com/$GH_REPO/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: operit2-build-diagnostics-${{ github.run_id }}
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
