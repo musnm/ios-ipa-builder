@@ -1,0 +1,33 @@
+name: Operit2 log report
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Extract original and diagnostic logs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p report
+          for job in 147247834474 147290349079; do
+            gh api "repos/$GH_REPO/actions/jobs/$job/logs" > "report/$job.log" 2> "report/$job.error" || true
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          text = ''
+          for p in Path('report').glob('*'):
+              data = p.read_text(errors='replace')
+              text += '\n### ' + p.name + '\n```text\n' + data[-45000:] + '\n```\n'
+          Path(os.environ['GITHUB_STEP_SUMMARY']).write_text(text)
+          print(text)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: operit2-original-log-report
+          path: report/
