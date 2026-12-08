@@ -1,0 +1,186 @@
+name: Build Operit2 IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Operit2 commit, tag or branch'
+        required: true
+        default: 'f350c2314e04a58ee299bb00bb7af068260fe7fa'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: operit2-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: AAswordman/Operit2
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+      - id: source
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Install ARM64 rootfs tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl python3 qemu-user-static binfmt-support
+      - name: Build Alpine ARM64 rootfs
+        run: sudo bash tools/runtime/ios/arm64/build_rootfs_linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: operit2-rootfs-${{ github.run_id }}
+          path: |
+            apps/flutter/app/ios/Runner/arm64-rootfs.tar.gz
+            apps/flutter/app/ios/Runner/arm64-rootfs.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  ipa:
+    needs: rootfs
+    runs-on: macos-15
+    timeout-minutes: 300
+    env:
+      RUSTFLAGS: -Awarnings
+      RUST_TOOLCHAIN_VERSION: 1.95.0
+      FVM_VERSION: 4.3.0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: AAswordman/Operit2
+          ref: ${{ needs.rootfs.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: operit2-rootfs-${{ github.run_id }}
+          path: apps/flutter/app/ios/Runner
+      - name: Verify rootfs checksum
+        working-directory: apps/flutter/app/ios/Runner
+        run: shasum -a 256 -c arm64-rootfs.tar.gz.sha256
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.11.5
+      - name: Install FVM
+        run: |
+          dart pub global activate fvm "$FVM_VERSION"
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: ~/fvm
+          key: ${{ runner.os }}-fvm-${{ hashFiles('apps/flutter/app/.fvmrc') }}
+      - name: Install pinned Flutter
+        working-directory: apps/flutter/app
+        run: fvm install --skip-pub-get
+      - uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: ${{ runner.os }}-pub-${{ hashFiles('apps/flutter/app/pubspec.lock') }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+      - name: Install runtime and V8 tools
+        run: |
+          brew install llvm@23 lld@23 cmake ninja
+          echo "$(brew --prefix llvm@23)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld@23)/bin" >> "$GITHUB_PATH"
+      - name: Identify toolchain
+        id: toolchain
+        run: |
+          toolchain_hash="$({
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            xcrun --sdk iphoneos clang --version
+            "$(brew --prefix llvm@23)/bin/clang" --version
+            "$(brew --prefix lld@23)/bin/ld64.lld" --version
+            cmake --version
+            ninja --version
+          } | shasum -a 256 | awk '{ print $1 }')"
+          echo "hash=$toolchain_hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: tools/release/work/ios-v8/*/aarch64-apple-ios
+          key: ${{ runner.os }}-${{ runner.arch }}-ios-v8-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('tools/build_scripts/prepare_ios_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+      - name: Build iOS ARM64 runtime
+        run: bash tools/runtime/ios/arm64/build.sh ios
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/git
+            ~/.cargo/registry
+            core/target
+            apps/flutter/native/operit-flutter-bridge/target
+            hosts/apple/target
+            hosts/web/target
+            target/operit-build-tools
+          key: ${{ runner.os }}-rust-${{ env.RUST_TOOLCHAIN_VERSION }}-cargo-ios-${{ hashFiles('core/Cargo.lock', 'core/crates/**/Cargo.toml', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock', 'apps/flutter/native/operit-flutter-bridge/Cargo.toml', 'hosts/apple/Cargo.lock', 'hosts/apple/Cargo.toml', 'hosts/web/Cargo.lock', 'hosts/web/Cargo.toml') }}
+      - name: Bundle models catalog
+        run: python3 tools/build_scripts/models_dev_bundle.py
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 4.0.10
+          actions-cache-folder: emsdk-cache
+      - name: Install plugin tools
+        run: |
+          npm install --prefix .ci-tools/typescript --no-audit --no-fund typescript@5.9.3
+          corepack enable
+      - name: Generate Dart proxy artifacts
+        run: |
+          cargo clean --manifest-path core/crates/proxy/local/Cargo.toml -p operit-proxy-local
+          cargo check --manifest-path core/crates/proxy/local/Cargo.toml --quiet
+          test -f apps/flutter/app/lib/core/proxy/generated/CoreProxyClients.g.dart
+          test -f apps/flutter/app/lib/core/proxy/generated/CoreProxyModels.g.dart
+      - name: Prepare jitless V8
+        run: |
+          rustup target add aarch64-apple-ios
+          python3 tools/build_scripts/prepare_ios_v8.py --target aarch64-apple-ios --env-file tools/release/work/ios-v8/device.env
+      - name: Build unsigned iOS app
+        run: python3 tools/build_scripts/build_flutter_ios.py
+      - name: Package and validate IPA
+        run: |
+          set -euo pipefail
+          APP=apps/flutter/app/build/ios/iphoneos/Runner.app
+          test -s "$APP/Runner"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          file "$APP/Runner" | tee "$RUNNER_TEMP/operit2-binary.txt"
+          grep -q arm64 "$RUNNER_TEMP/operit2-binary.txt"
+          mkdir -p "$RUNNER_TEMP/operit2-ipa/Payload" "$GITHUB_WORKSPACE/ipa-output"
+          ditto "$APP" "$RUNNER_TEMP/operit2-ipa/Payload/Runner.app"
+          cd "$RUNNER_TEMP/operit2-ipa"
+          ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/ipa-output/Operit2-unsigned.ipa"
+          cd "$GITHUB_WORKSPACE/ipa-output"
+          unzip -t Operit2-unsigned.ipa > "$RUNNER_TEMP/operit2-zip-check.txt"
+          unzip -Z1 Operit2-unsigned.ipa | grep -x 'Payload/Runner.app/Info.plist'
+          shasum -a 256 Operit2-unsigned.ipa > Operit2-unsigned.ipa.sha256
+          echo 'Source: AAswordman/Operit2@${{ needs.rootfs.outputs.source_sha }}' > SOURCE.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Operit2-unsigned-ipa
+          path: ipa-output/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish IPA release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ needs.rootfs.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          TAG="operit2-ipa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          printf 'Source: https://github.com/AAswordman/Operit2/commit/%s\n\nUnsigned arm64 device IPA. SHA-256 included.\n' "$SOURCE_SHA" > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$TAG" ipa-output/* --title "Operit2 unsigned IPA #${GITHUB_RUN_NUMBER}" --notes-file "$RUNNER_TEMP/release-notes.md" --target "$GITHUB_SHA"
+          echo "IPA release: https://github.com/$GH_REPO/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
