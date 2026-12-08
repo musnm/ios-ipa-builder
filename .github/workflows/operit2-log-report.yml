@@ -14,17 +14,23 @@ jobs:
           run-id: 48011523664
           github-token: ${{ github.token }}
           path: diagnostics
-      - name: Summarize
+      - name: Summarize workload
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          import re
+          import re, collections
           t=Path('diagnostics/v8.log').read_text(errors='replace')
-          p=re.findall(r'^.*\[\d+/\d+\].*$',t,re.M)
-          print('FIRST PROGRESS:', '\n'.join(p[:3]))
-          print('LAST PROGRESS:', '\n'.join(p[-8:]))
-          print('FAILURES:', '\n'.join(x for x in t.splitlines() if 'FAILED:' in x or 'error:' in x)[:2000])
-          t=Path('diagnostics/processes.log').read_text()
-          print('PROCESS SAMPLE:')
-          print('\n'.join(x[:260] for x in t.splitlines() if 'ninja' in x or 'cargo build' in x)[-2000:])
+          p=re.findall(r'^.*\[(\d+)/(\d+)\] (.*)$',t,re.M)
+          print('Progress:', p[-1])
+          print('Completed workload:', collections.Counter(x[2].split()[0] for x in p))
+          print('Deprecated attribute warning lines:', t.count('warning:'))
+          print('Ninja invocation:', '\n'.join(x[:1500] for x in t.splitlines() if 'ninja -C' in x)[:1700])
+          samples=re.split(r'(?m)^(?=Tue Dec)',Path('diagnostics/processes.log').read_text())
+          for s in samples:
+              rows=[]
+              for line in s.splitlines():
+                  a=line.split(None,6)
+                  if len(a)==7 and a[0].isdigit() and 'clang++' in a[6]:
+                      rows.append(float(a[2]))
+              if rows: print(s.splitlines()[0], 'clang processes=',len(rows),'aggregate CPU=',round(sum(rows),1))
           PY
