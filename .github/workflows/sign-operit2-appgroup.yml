@@ -6,8 +6,9 @@ permissions:
   actions: read
 jobs:
   sign:
-    runs-on: macos-15
-    timeout-minutes: 40
+    # Intel 池更易分配到机器，签名与 CPU 架构无关
+    runs-on: macos-15-intel
+    timeout-minutes: 30
     steps:
       - name: Install ldid
         run: |
@@ -16,11 +17,19 @@ jobs:
           brew install ldid 2>/dev/null || true
           if ! command -v ldid >/dev/null 2>&1; then
             curl -fLsS --retry 5 -o "$HOME/bin/ldid" \
-              "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_arm64"
-            chmod +x "$HOME/bin/ldid"
+              "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_x86_64"
+            chmod +x "$HOME/bin/ldid" || true
             echo "$HOME/bin" >> "$GITHUB_PATH"
           fi
+          export PATH="$HOME/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
+          if ! command -v ldid >/dev/null 2>&1; then
+            echo "trying arm64 binary under Rosetta"
+            curl -fLsS --retry 5 -o "$HOME/bin/ldid" \
+              "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_arm64"
+            chmod +x "$HOME/bin/ldid" || true
+          fi
           command -v ldid
+          ldid -h 2>&1 | head -3 || true
       - name: Fetch script
         run: |
           set -euo pipefail
@@ -39,7 +48,7 @@ jobs:
       - name: Sign with App Group only
         run: |
           set -euo pipefail
-          export PATH="$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          export PATH="$HOME/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
           cd unsigned
           unzip -q Operit2-iOS16-unsigned.ipa -d work
           python3 ../.builder/sign.py work/Payload/Runner.app --mode adhoc --team 8KLRN8Q2NA 2>&1 | tee ../sign.log
@@ -48,7 +57,6 @@ jobs:
           "$LDID" -e work/Payload/Runner.app/PlugIns/ShareExtension.appex/ShareExtension | tee ../extension.entitlements
           grep -q 'group.app.operit.incoming' ../runner.entitlements
           grep -q 'group.app.operit.incoming' ../extension.entitlements
-          # 关键校验：确保没有混入会导致拒启的平台权限
           if grep -q 'platform-application' ../runner.entitlements; then
             echo "::error::platform-application must not be present"; exit 1
           fi
@@ -83,4 +91,4 @@ jobs:
             runner.entitlements extension.entitlements \
             --repo "$GH_REPO" --target main \
             --title 'Operit2 iOS16 with App Group only' \
-            --notes 'Re-signed minimal: only com.apple.security.application-groups = group.app.operit.incoming. No platform-application or debug entitlements.'
+            --notes 'Minimal re-sign: only com.apple.security.application-groups = group.app.operit.incoming.'
