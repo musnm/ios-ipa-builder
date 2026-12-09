@@ -1,0 +1,138 @@
+name: Build Operit2 iOS16 with App Group fallback
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: operit2-fallback
+  cancel-in-progress: false
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 260
+    env:
+      RUSTFLAGS: -Awarnings
+      PYTHONUNBUFFERED: '1'
+      CARGO_TERM_COLOR: never
+      IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+      OPERIT_ARM64_DEPLOYMENT_TARGET: '16.0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout pinned source
+        uses: actions/checkout@v4
+        with:
+          repository: AAswordman/Operit2
+          ref: f350c2314e04a58ee299bb00bb7af068260fe7fa
+          persist-credentials: false
+      - name: Fetch overlays
+        run: |
+          set -euo pipefail
+          mkdir -p diagnostics .builder
+          for s in prepare-operit2-ios16.py validate-operit2-ios16.py apply-app-group-fallback.py; do
+            curl -fLsS --retry 8 --retry-delay 5 --retry-all-errors \
+              "https://raw.githubusercontent.com/musnm/ios-ipa-builder/main/scripts/${s}" -o ".builder/${s}"
+            python3 -m py_compile ".builder/${s}"
+          done
+      - name: Apply iOS 16 and App Group fallback overlays
+        run: |
+          set -euo pipefail
+          python3 .builder/prepare-operit2-ios16.py
+          python3 .builder/apply-app-group-fallback.py .
+          git diff -- apps/flutter/app/ios hosts/ios/linux-runtime > diagnostics/overlay.patch
+          grep -q 'applicationSupportDirectory' apps/flutter/app/ios/Shared/IncomingFileStore.swift
+      - name: Reuse rootfs
+        uses: actions/download-artifact@v4
+        with:
+          name: operit2-rootfs-48014717878
+          run-id: 48014717878
+          github-token: ${{ github.token }}
+          path: apps/flutter/app/ios/Runner
+      - name: Verify rootfs
+        working-directory: apps/flutter/app/ios/Runner
+        run: shasum -a 256 -c arm64-rootfs.tar.gz.sha256
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.11.5
+      - name: Install FVM
+        run: |
+          dart pub global activate fvm 4.3.0
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: ~/fvm
+          key: fvm-${{ hashFiles('apps/flutter/app/.fvmrc') }}
+      - name: Install pinned Flutter
+        working-directory: apps/flutter/app
+        run: fvm install --skip-pub-get
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: aarch64-apple-ios
+      - name: Install toolchain
+        run: |
+          brew install llvm@23 lld@23 cmake ninja
+          echo "$(brew --prefix llvm@23)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld@23)/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: tools/release/work/ios-v8
+          key: ios-v8-${{ hashFiles('tools/build_scripts/prepare_ios_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+          restore-keys: |
+            ios-v8-
+      - name: Prepare jitless V8
+        timeout-minutes: 200
+        run: python3 tools/build_scripts/prepare_ios_v8.py --target aarch64-apple-ios --env-file tools/release/work/ios-v8/device.env 2>&1 | tee diagnostics/v8.log
+      - name: Build runtime
+        run: bash tools/runtime/ios/arm64/build.sh ios
+      - name: Bundle models
+        run: python3 tools/build_scripts/models_dev_bundle.py
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 4.0.10
+          actions-cache-folder: emsdk-cache
+      - name: Install plugin tools
+        run: |
+          npm install --prefix .ci-tools/typescript --no-audit --no-fund typescript@5.9.3
+          corepack enable
+      - name: Generate Dart proxies
+        run: cargo check --manifest-path core/crates/proxy/local/Cargo.toml --quiet
+      - name: Build app
+        timeout-minutes: 120
+        run: python3 tools/build_scripts/build_flutter_ios.py --skip-proxy-generation --skip-package --build-number 68 2>&1 | tee diagnostics/ios.log
+      - name: Validate iOS 16 target
+        run: python3 .builder/validate-operit2-ios16.py apps/flutter/app/build/ios/iphoneos/Runner.app
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=apps/flutter/app/build/ios/iphoneos/Runner.app
+          rm -rf "$RUNNER_TEMP/p" ipa-output
+          mkdir -p "$RUNNER_TEMP/p/Payload" ipa-output
+          ditto "$APP" "$RUNNER_TEMP/p/Payload/Runner.app"
+          cd "$RUNNER_TEMP/p"
+          ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/ipa-output/Operit2-iOS16-fallback-unsigned.ipa"
+          cd "$GITHUB_WORKSPACE/ipa-output"
+          shasum -a 256 Operit2-iOS16-fallback-unsigned.ipa | tee Operit2-iOS16-fallback-unsigned.ipa.sha256
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Operit2-iOS16-fallback-ipa
+          path: ipa-output/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="operit2-fallback-${GITHUB_RUN_ID}"
+          gh release create "$TAG" ipa-output/* --repo "$GH_REPO" --target main \
+            --title 'Operit2 iOS16 + App Group fallback' \
+            --notes 'Unsigned iOS 16 build with IncomingFileStore fallback to Application Support when the App Group container is unavailable.'
