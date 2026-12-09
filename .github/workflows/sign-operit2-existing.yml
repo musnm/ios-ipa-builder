@@ -1,0 +1,86 @@
+name: Sign existing Operit2 build
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  sign:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Install ldid
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/bin"
+          brew install ldid 2>/dev/null || true
+          if ! command -v ldid >/dev/null 2>&1; then
+            curl -fLsS --retry 5 -o "$HOME/bin/ldid" \
+              "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_arm64"
+            chmod +x "$HOME/bin/ldid"
+            echo "$HOME/bin" >> "$GITHUB_PATH"
+          fi
+          export PATH="$HOME/bin:$PATH"
+          command -v ldid
+          ldid --version 2>&1 | head -3 || true
+      - name: Fetch signing script
+        run: |
+          set -euo pipefail
+          mkdir -p .builder
+          curl -fLsS --retry 5 \
+            "https://raw.githubusercontent.com/musnm/ios-ipa-builder/3cb5bf33eb/scripts/sign-operit2-trollstore.py" \
+            -o .builder/sign.py
+          python3 -m py_compile .builder/sign.py
+      - name: Download unsigned IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: Operit2-iOS16-unsigned-ipa
+          run-id: 48231246729
+          github-token: ${{ github.token }}
+          path: unsigned
+      - name: Unpack, sign, repack
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          cd unsigned
+          unzip -q Operit2-iOS16-unsigned.ipa -d work
+          ls work/Payload
+          python3 ../.builder/sign.py work/Payload/Runner.app 2>&1 | tee ../sign.log
+          LDID="$(command -v ldid)"
+          "$LDID" -e work/Payload/Runner.app/Runner | tee ../runner.entitlements
+          "$LDID" -e work/Payload/Runner.app/PlugIns/ShareExtension.appex/ShareExtension | tee ../extension.entitlements
+          grep -q 'group.app.operit.incoming' ../runner.entitlements
+          grep -q 'group.app.operit.incoming' ../extension.entitlements
+          cd work
+          mkdir -p ../out
+          ditto -c -k --sequesterRsrc --keepParent Payload ../out/Operit2-iOS16-TrollStore.ipa
+          cd ../out
+          shasum -a 256 Operit2-iOS16-TrollStore.ipa > Operit2-iOS16-TrollStore.ipa.sha256
+          cat Operit2-iOS16-TrollStore.ipa.sha256
+      - name: Upload signed IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Operit2-iOS16-TrollStore-ipa
+          path: |
+            unsigned/out/Operit2-iOS16-TrollStore.ipa
+            unsigned/out/Operit2-iOS16-TrollStore.ipa.sha256
+            runner.entitlements
+            extension.entitlements
+            sign.log
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="operit2-trollstore-${GITHUB_RUN_ID}"
+          gh release create "$TAG" \
+            unsigned/out/Operit2-iOS16-TrollStore.ipa \
+            unsigned/out/Operit2-iOS16-TrollStore.ipa.sha256 \
+            runner.entitlements extension.entitlements \
+            --repo "$GH_REPO" --target main \
+            --title 'Operit2 iOS16 TrollStore signed' \
+            --notes 'Existing iOS 16 build re-signed with ldid and App Group group.app.operit.incoming for TrollStore.'
