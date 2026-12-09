@@ -33,10 +33,37 @@ jobs:
           mkdir -p diagnostics .builder
           for script in prepare-operit2-ios16.py validate-operit2-ios16.py sign-operit2-trollstore.py; do
             curl -fLsS --retry 8 --retry-delay 5 --retry-all-errors \
+              "https://raw.githubusercontent.com/musnm/ios-ipa-builder/522eb8ae6f/scripts/${script}" \
+              -o ".builder/${script}" 2>/dev/null || \
+            curl -fLsS --retry 8 --retry-delay 5 --retry-all-errors \
               "https://raw.githubusercontent.com/musnm/ios-ipa-builder/main/scripts/${script}" \
               -o ".builder/${script}"
             python3 -m py_compile ".builder/${script}"
           done
+          grep -q 'ldid' .builder/sign-operit2-trollstore.py
+      - name: Install ldid early and verify
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/bin" diagnostics
+          export PATH="$HOME/bin:$PATH"
+          installed=""
+          if brew install ldid 2>/dev/null; then installed="$(command -v ldid || true)"; fi
+          if [ -z "$installed" ] && brew install ldid2 2>/dev/null; then installed="$(command -v ldid2 || true)"; fi
+          if [ -z "$installed" ]; then
+            url="https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_arm64"
+            curl -fLsS --retry 5 --retry-all-errors -o "$HOME/bin/ldid" "$url" || true
+            chmod +x "$HOME/bin/ldid" 2>/dev/null || true
+          fi
+          export PATH="$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          ldid_path="$(command -v ldid || command -v ldid2 || true)"
+          if [ -z "$ldid_path" ]; then
+            echo "::error::ldid unavailable; every install path failed"
+            brew search ldid || true
+            exit 1
+          fi
+          echo "ldid at: $ldid_path" | tee diagnostics/ldid.txt
+          "$ldid_path" --version 2>&1 | tee -a diagnostics/ldid.txt || "$ldid_path" -h 2>&1 | head -5 | tee -a diagnostics/ldid.txt || true
       - name: Apply iOS 16 compatibility overlay
         run: |
           set -euo pipefail
@@ -74,17 +101,16 @@ jobs:
         with:
           toolchain: 1.95.0
           targets: aarch64-apple-ios
-      - name: Install toolchain including ldid
+      - name: Install compile toolchain
         run: |
           set -euo pipefail
-          brew install llvm@23 lld@23 cmake ninja ldid
+          brew install llvm@23 lld@23 cmake ninja
           llvm_prefix="$(brew --prefix llvm@23)"
           lld_prefix="$(brew --prefix lld@23)"
           echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
           echo "$lld_prefix/bin" >> "$GITHUB_PATH"
           echo "OPERIT_IOS_V8_LLVM=$llvm_prefix" >> "$GITHUB_ENV"
           echo "OPERIT_IOS_V8_LLD=$lld_prefix" >> "$GITHUB_ENV"
-          ldid -v || true
       - uses: actions/cache@v4
         id: v8cache
         with:
@@ -121,12 +147,19 @@ jobs:
       - name: Embed entitlements and sign
         run: |
           set -euo pipefail
+          export PATH="$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
           APP=apps/flutter/app/build/ios/iphoneos/Runner.app
           python3 .builder/sign-operit2-trollstore.py "$APP" 2>&1 | tee diagnostics/sign.log
-          echo '--- entitlements read back ---'
-          ldid -e "$APP/Runner" | tee diagnostics/entitlements.plist
-          grep -q 'group.app.operit.incoming' diagnostics/entitlements.plist
-          ldid -e "$APP/PlugIns/ShareExtension.appex/ShareExtension" | grep -q 'group.app.operit.incoming'
+      - name: Verify signed entitlements
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          APP=apps/flutter/app/build/ios/iphoneos/Runner.app
+          LDID="$(command -v ldid || command -v ldid2)"
+          "$LDID" -e "$APP/Runner" | tee diagnostics/runner.entitlements
+          grep -q 'group.app.operit.incoming' diagnostics/runner.entitlements
+          "$LDID" -e "$APP/PlugIns/ShareExtension.appex/ShareExtension" | tee diagnostics/extension.entitlements
+          grep -q 'group.app.operit.incoming' diagnostics/extension.entitlements
       - name: Package signed IPA
         run: |
           set -euo pipefail
